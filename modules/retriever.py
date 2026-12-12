@@ -3,6 +3,7 @@ import os
 from functools import lru_cache
 
 from dotenv import load_dotenv
+from astrapy.exceptions.data_api_exceptions import DataAPIException
 from langchain_astradb import AstraDBVectorStore
 from langchain_core.documents import Document
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -13,7 +14,11 @@ RETRIEVAL_COUNT = 6
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L12-v2"
 
 
-class MovieRetrievalConfigurationError(RuntimeError):
+class MovieRetrievalError(RuntimeError):
+    """Raised when movie documents cannot be retrieved."""
+
+
+class MovieRetrievalConfigurationError(MovieRetrievalError):
     """Raised when the movie vector store is not configured."""
 
 
@@ -35,16 +40,26 @@ def _get_movie_retriever():
         )
 
     embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
-    vector_store = AstraDBVectorStore(
-        embedding=embeddings,
-        api_endpoint=api_endpoint,
-        collection_name="moviesdb",
-        token=token,
-        namespace=None,
-    )
+    try:
+        vector_store = AstraDBVectorStore(
+            embedding=embeddings,
+            api_endpoint=api_endpoint,
+            collection_name="moviesdb",
+            token=token,
+            namespace=None,
+        )
+    except DataAPIException as exc:
+        raise MovieRetrievalError(
+            "AstraDB could not initialize the movie collection."
+        ) from exc
     return vector_store.as_retriever(search_kwargs={"k": RETRIEVAL_COUNT})
 
 
 async def retrieve_movie_documents(query: str) -> list[Document]:
     retriever = await asyncio.to_thread(_get_movie_retriever)
-    return await asyncio.to_thread(retriever.invoke, query)
+    try:
+        return await asyncio.to_thread(retriever.invoke, query)
+    except DataAPIException as exc:
+        raise MovieRetrievalError(
+            "AstraDB could not retrieve movie documents."
+        ) from exc

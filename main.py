@@ -24,10 +24,7 @@ from pydantic import BaseModel, Field
 
 from modules.prompts import build_system_prompt
 from modules.reranker import RerankingError, rerank_documents
-from modules.retriever import (
-    MovieRetrievalConfigurationError,
-    retrieve_movie_documents,
-)
+from modules.retriever import MovieRetrievalError, retrieve_movie_documents
 
 load_dotenv()
 
@@ -181,8 +178,8 @@ async def recommend(req: RecommendRequest):
 
     try:
         candidate_documents = await retrieve_movie_documents(user_prompt)
-    except MovieRetrievalConfigurationError as exc:
-        logger.error("Movie retrieval configuration error: %s", exc)
+    except MovieRetrievalError as exc:
+        logger.error("Movie retrieval failed: %s", exc)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     try:

@@ -8,5 +8,8 @@ langchain-huggingface
 langchain
 langchain-astradb
 langchain-openai
+sentence-transformers<5
+transformers<5
+huggingface-hub<1
 # Use plain uvicorn instead of uvicorn[standard] to avoid the Python 3.14 build issue
 # while keeping the app runnable on Render and locally.
