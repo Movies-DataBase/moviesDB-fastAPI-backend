@@ -1,4 +1,5 @@
 import unittest
+import os
 from unittest.mock import AsyncMock, patch
 
 from langchain_core.documents import Document
@@ -37,27 +38,28 @@ class RecommendRouteTests(unittest.IsolatedAsyncioTestCase):
             '"reason":"Thoughtful science fiction."}]'
         )
 
-        with self.assertLogs("movie-recs", level="INFO") as captured:
-            with (
-                patch(
-                    "main.retrieve_movie_documents",
-                    new_callable=AsyncMock,
-                    return_value=[movie],
-                ),
-                patch(
-                    "main.rerank_documents",
-                    new_callable=AsyncMock,
-                    return_value=[movie],
-                ) as rerank,
-                patch(
-                    "main.call_openrouter",
-                    new_callable=AsyncMock,
-                    return_value=generated_json,
-                ) as generate,
-            ):
-                response = await main.recommend(
-                    main.RecommendRequest(favorite_movies=["Interstellar"], count=1)
-                )
+        with patch.dict(os.environ, {"ENABLE_RERANKING": "true"}):
+            with self.assertLogs("movie-recs", level="INFO") as captured:
+                with (
+                    patch(
+                        "main.retrieve_movie_documents",
+                        new_callable=AsyncMock,
+                        return_value=[movie],
+                    ),
+                    patch(
+                        "main.rerank_documents",
+                        new_callable=AsyncMock,
+                        return_value=[movie],
+                    ) as rerank,
+                    patch(
+                        "main.call_openrouter",
+                        new_callable=AsyncMock,
+                        return_value=generated_json,
+                    ) as generate,
+                ):
+                    response = await main.recommend(
+                        main.RecommendRequest(favorite_movies=["Interstellar"], count=1)
+                    )
 
         self.assertEqual(response.recommendations[0].title, "Arrival")
         self.assertEqual(rerank.await_args.args[1], [movie])
@@ -77,6 +79,38 @@ class RecommendRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(stage, log_output)
         self.assertNotIn("Interstellar", log_output)
         self.assertNotIn(movie.page_content, log_output)
+
+    async def test_skips_reranking_when_switch_is_false(self):
+        movie = Document(
+            page_content="A linguist makes first contact with an alien species.",
+            metadata={"title": "Arrival", "year": "2016"},
+        )
+        generated_json = (
+            '[{"title":"Arrival","year":"2016","genre":"Sci-Fi",'
+            '"reason":"Thoughtful science fiction."}]'
+        )
+
+        with patch.dict(os.environ, {"ENABLE_RERANKING": "false"}):
+            with (
+                patch(
+                    "main.retrieve_movie_documents",
+                    new_callable=AsyncMock,
+                    return_value=[movie],
+                ),
+                patch("main.rerank_documents", new_callable=AsyncMock) as rerank,
+                patch(
+                    "main.call_openrouter",
+                    new_callable=AsyncMock,
+                    return_value=generated_json,
+                ) as generate,
+            ):
+                response = await main.recommend(
+                    main.RecommendRequest(favorite_movies=["Interstellar"], count=1)
+                )
+
+        self.assertEqual(response.recommendations[0].title, "Arrival")
+        rerank.assert_not_awaited()
+        self.assertIn(movie.page_content, generate.await_args.args[1])
 
 
 if __name__ == "__main__":

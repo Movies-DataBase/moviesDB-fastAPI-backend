@@ -114,6 +114,16 @@ def build_user_prompt(req: RecommendRequest) -> str:
     return "\n".join(parts) if parts else "Recommend 5 well-loved movies across genres."
 
 
+def is_reranking_enabled() -> bool:
+    value = os.getenv("ENABLE_RERANKING", "false").strip().lower()
+    if value not in {"true", "false"}:
+        raise HTTPException(
+            status_code=500,
+            detail="ENABLE_RERANKING must be either 'true' or 'false'.",
+        )
+    return value == "true"
+
+
 async def call_openrouter(model_id: str, system_prompt: str, user_prompt: str) -> str:
     if not OPENROUTER_API_KEY:
         raise HTTPException(status_code=500, detail="OPENROUTER_API_KEY is not configured on the server.")
@@ -181,6 +191,12 @@ async def recommend(req: RecommendRequest):
         request_id,
         req.count,
     )
+    reranking_enabled = is_reranking_enabled()
+    logger.info(
+        "[%s] Document reranking is %s.",
+        request_id,
+        "enabled" if reranking_enabled else "disabled",
+    )
 
     logger.info("[%s] Fetching candidate movie documents.", request_id)
     try:
@@ -194,28 +210,36 @@ async def recommend(req: RecommendRequest):
         len(candidate_documents),
     )
 
-    if candidate_documents:
+    if reranking_enabled:
+        if candidate_documents:
+            logger.info(
+                "[%s] Sending %d candidate documents for reranking.",
+                request_id,
+                len(candidate_documents),
+            )
+        else:
+            logger.info("[%s] No candidates found; skipping reranking.", request_id)
+        try:
+            reranked_documents = await rerank_documents(
+                user_prompt,
+                candidate_documents,
+                model_id=model_id,
+            )
+        except RerankingError as exc:
+            logger.error("[%s] Document reranking failed: %s", request_id, exc)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         logger.info(
-            "[%s] Sending %d candidate documents for reranking.",
+            "[%s] Reranking complete; got %d ranked documents.",
             request_id,
-            len(candidate_documents),
+            len(reranked_documents),
         )
     else:
-        logger.info("[%s] No candidates found; skipping reranking.", request_id)
-    try:
-        reranked_documents = await rerank_documents(
-            user_prompt,
-            candidate_documents,
-            model_id=model_id,
+        reranked_documents = candidate_documents
+        logger.info(
+            "[%s] Reranking disabled; using %d documents in retrieval order.",
+            request_id,
+            len(reranked_documents),
         )
-    except RerankingError as exc:
-        logger.error("[%s] Document reranking failed: %s", request_id, exc)
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-    logger.info(
-        "[%s] Reranking complete; got %d ranked documents.",
-        request_id,
-        len(reranked_documents),
-    )
 
     logger.info("[%s] Building the final prompt with ranked document context.", request_id)
     system_prompt = build_system_prompt(reranked_documents)
