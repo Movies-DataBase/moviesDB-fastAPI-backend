@@ -22,6 +22,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from modules.prompts import build_system_prompt
+from modules.reranker import RerankingError, rerank_documents
+from modules.retriever import (
+    MovieRetrievalConfigurationError,
+    retrieve_movie_documents,
+)
+
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
@@ -91,60 +98,6 @@ class RecommendResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # OpenRouter helpers
 # ---------------------------------------------------------------------------
-async def get_best_free_model() -> str:
-    """
-    Fetch OpenRouter's model list, filter to $0-cost ("free") models,
-    and pick the one with the largest context window as a proxy for
-    "best" general-purpose free model.
-    """
-    now = time.time()
-    if _model_cache["model_id"] and (now - _model_cache["fetched_at"] < CACHE_TTL):
-        return _model_cache["model_id"]
-
-    async with httpx.AsyncClient(timeout=20) as client:
-        resp = await client.get(f"{OPENROUTER_BASE_URL}/models")
-        resp.raise_for_status()
-        data = resp.json()["data"]
-
-    free_models = []
-    for m in data:
-        pricing = m.get("pricing", {})
-        try:
-            prompt_cost = float(pricing.get("prompt", "1"))
-            completion_cost = float(pricing.get("completion", "1"))
-        except (TypeError, ValueError):
-            continue
-        # OpenRouter marks free models with ":free" suffix and $0 pricing
-        if prompt_cost == 0 and completion_cost == 0 and m["id"].endswith(":free"):
-            free_models.append(m)
-
-    if not free_models:
-        raise HTTPException(status_code=503, detail="No free models currently available on OpenRouter.")
-
-    # Rank by context length (bigger context = generally more capable / flexible)
-    free_models.sort(key=lambda m: m.get("context_length", 0), reverse=True)
-    best = free_models[0]["id"]
-    print(free_models)
-
-    _model_cache["model_id"] = best
-    _model_cache["fetched_at"] = now
-    logger.info(f"Selected free model: {best}")
-    return best
-
-
-SYSTEM_PROMPT = """You are a knowledgeable, tasteful film recommendation expert.
-Given a user's favorite movies, preferred genres, mood, and language preferences,
-recommend movies they are highly likely to enjoy.
-
-Rules:
-- Recommend real, existing movies only. Do not invent titles.
-- Never recommend anything in the user's exclude list.
-- Prefer variety (different decades/directors) unless the user's taste is very narrow.
-- Respond ONLY with a valid JSON array, no markdown fences, no commentary. Format:
-[
-  {"title": "...", "year": "YYYY", "genre": "...", "reason": "1-2 sentence reason tailored to this user"}
-]
-"""
 
 
 def build_user_prompt(req: RecommendRequest) -> str:
@@ -220,31 +173,30 @@ async def health():
     return {"status": "ok"}
 
 
-@app.get("/free-models")
-async def list_free_models():
-    """Debug endpoint: see every free model OpenRouter currently offers."""
-    async with httpx.AsyncClient(timeout=20) as client:
-        resp = await client.get(f"{OPENROUTER_BASE_URL}/models")
-        resp.raise_for_status()
-        data = resp.json()["data"]
-
-    free_models = [
-        {"id": m["id"], "context_length": m.get("context_length"), "name": m.get("name")}
-        for m in data
-        if m["id"].endswith(":free")
-    ]
-    free_models.sort(key=lambda m: m["context_length"] or 0, reverse=True)
-    return {"count": len(free_models), "models": free_models}
-
-
 @app.post("/recommend", response_model=RecommendResponse)
 async def recommend(req: RecommendRequest):
-    model_id = 'nvidia/nemotron-3.5-lightning:free'
-    # model_id = await get_best_free_model()
 
+    model_id = 'nvidia/nemotron-3.5-lightning:free'
     user_prompt = build_user_prompt(req)
 
-    raw_output = await call_openrouter(model_id, SYSTEM_PROMPT, user_prompt)
+    try:
+        candidate_documents = await retrieve_movie_documents(user_prompt)
+    except MovieRetrievalConfigurationError as exc:
+        logger.error("Movie retrieval configuration error: %s", exc)
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    try:
+        reranked_documents = await rerank_documents(
+            user_prompt,
+            candidate_documents,
+            model_id=model_id,
+        )
+    except RerankingError as exc:
+        logger.error("Document reranking failed: %s", exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    system_prompt = build_system_prompt(reranked_documents)
+    raw_output = await call_openrouter(model_id, system_prompt, user_prompt)
     recommendations = parse_recommendations(raw_output)
 
     if recommendations is None:

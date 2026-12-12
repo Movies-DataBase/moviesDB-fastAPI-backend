@@ -15,8 +15,13 @@ source venv/bin/activate      # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 
 cp .env.example .env
-# edit .env and paste your OpenRouter key
+# configure the OpenRouter and Astra DB credentials in .env
 ```
+
+The recommendation endpoint uses `OPENROUTER_API_KEY` for reranking and
+generation, and `ASTRA_DB_API_ENDPOINT` plus `ASTRA_DB_TOKEN` to retrieve movie
+documents from the `moviesdb` collection. The collection must use embeddings
+from `sentence-transformers/all-MiniLM-L12-v2`, matching the API retriever.
 
 ## Run
 
