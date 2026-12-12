@@ -15,6 +15,7 @@ import os
 import time
 import logging
 from typing import Optional
+from uuid import uuid4
 
 import httpx
 from dotenv import load_dotenv
@@ -172,16 +173,35 @@ async def health():
 
 @app.post("/recommend", response_model=RecommendResponse)
 async def recommend(req: RecommendRequest):
-
+    request_id = uuid4().hex[:8]
     model_id = 'nvidia/nemotron-3.5-lightning:free'
     user_prompt = build_user_prompt(req)
+    logger.info(
+        "[%s] Recommendation request received (requested_count=%d).",
+        request_id,
+        req.count,
+    )
 
+    logger.info("[%s] Fetching candidate movie documents.", request_id)
     try:
         candidate_documents = await retrieve_movie_documents(user_prompt)
     except MovieRetrievalError as exc:
-        logger.error("Movie retrieval failed: %s", exc)
+        logger.error("[%s] Movie retrieval failed: %s", request_id, exc)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    logger.info(
+        "[%s] Fetched %d candidate movie documents.",
+        request_id,
+        len(candidate_documents),
+    )
 
+    if candidate_documents:
+        logger.info(
+            "[%s] Sending %d candidate documents for reranking.",
+            request_id,
+            len(candidate_documents),
+        )
+    else:
+        logger.info("[%s] No candidates found; skipping reranking.", request_id)
     try:
         reranked_documents = await rerank_documents(
             user_prompt,
@@ -189,15 +209,31 @@ async def recommend(req: RecommendRequest):
             model_id=model_id,
         )
     except RerankingError as exc:
-        logger.error("Document reranking failed: %s", exc)
+        logger.error("[%s] Document reranking failed: %s", request_id, exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    logger.info(
+        "[%s] Reranking complete; got %d ranked documents.",
+        request_id,
+        len(reranked_documents),
+    )
 
+    logger.info("[%s] Building the final prompt with ranked document context.", request_id)
     system_prompt = build_system_prompt(reranked_documents)
+    logger.info("[%s] Calling the recommendation model.", request_id)
     raw_output = await call_openrouter(model_id, system_prompt, user_prompt)
+    logger.info("[%s] Recommendation model returned output; parsing response.", request_id)
     recommendations = parse_recommendations(raw_output)
 
     if recommendations is None:
-        # Return raw text so the client isn't left with nothing
+        logger.warning(
+            "[%s] Recommendation output was not valid JSON; returning raw output.",
+            request_id,
+        )
         return RecommendResponse(model_used=model_id, recommendations=[], raw_text=raw_output)
 
+    logger.info(
+        "[%s] Sending recommendation response to client (count=%d).",
+        request_id,
+        len(recommendations),
+    )
     return RecommendResponse(model_used=model_id, recommendations=recommendations)

@@ -37,30 +37,46 @@ class RecommendRouteTests(unittest.IsolatedAsyncioTestCase):
             '"reason":"Thoughtful science fiction."}]'
         )
 
-        with (
-            patch(
-                "main.retrieve_movie_documents",
-                new_callable=AsyncMock,
-                return_value=[movie],
-            ),
-            patch(
-                "main.rerank_documents",
-                new_callable=AsyncMock,
-                return_value=[movie],
-            ) as rerank,
-            patch(
-                "main.call_openrouter",
-                new_callable=AsyncMock,
-                return_value=generated_json,
-            ) as generate,
-        ):
-            response = await main.recommend(
-                main.RecommendRequest(favorite_movies=["Interstellar"], count=1)
-            )
+        with self.assertLogs("movie-recs", level="INFO") as captured:
+            with (
+                patch(
+                    "main.retrieve_movie_documents",
+                    new_callable=AsyncMock,
+                    return_value=[movie],
+                ),
+                patch(
+                    "main.rerank_documents",
+                    new_callable=AsyncMock,
+                    return_value=[movie],
+                ) as rerank,
+                patch(
+                    "main.call_openrouter",
+                    new_callable=AsyncMock,
+                    return_value=generated_json,
+                ) as generate,
+            ):
+                response = await main.recommend(
+                    main.RecommendRequest(favorite_movies=["Interstellar"], count=1)
+                )
 
         self.assertEqual(response.recommendations[0].title, "Arrival")
         self.assertEqual(rerank.await_args.args[1], [movie])
         self.assertIn(movie.page_content, generate.await_args.args[1])
+        log_output = "\n".join(captured.output)
+        for stage in (
+            "Recommendation request received",
+            "Fetching candidate movie documents",
+            "Fetched 1 candidate movie documents",
+            "Sending 1 candidate documents for reranking",
+            "Reranking complete; got 1 ranked documents",
+            "Building the final prompt with ranked document context",
+            "Calling the recommendation model",
+            "Recommendation model returned output; parsing response",
+            "Sending recommendation response to client (count=1)",
+        ):
+            self.assertIn(stage, log_output)
+        self.assertNotIn("Interstellar", log_output)
+        self.assertNotIn(movie.page_content, log_output)
 
 
 if __name__ == "__main__":
